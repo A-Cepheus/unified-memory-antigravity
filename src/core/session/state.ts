@@ -1,65 +1,93 @@
+// GENERATED FROM unified-memory-core — DO NOT EDIT DIRECTLY.
+// Source: unified-memory-core/src/session/state.ts
+// Run `npm run sync` in unified-memory-core to update.
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_CONFIG,
   type DiagnosticEvent,
+  type LocalePreference,
   type SessionState,
   type UnifiedMemoryConfig,
   type WorkspaceExternalTrustConfig,
 } from '../types.js';
 import { atomicWriteFile } from '../claude/memory.js';
-import { canonicalizeFsPath } from '../claude/paths.js';
+import { canonicalizeFsPath, expandHome } from '../claude/paths.js';
+import { getWorkspaceExternalTrust, sanitizeExternalRuleTrust } from '../claude/trust.js';
+
+export { getWorkspaceExternalTrust };
 
 const MAX_DIAGNOSTIC_LINES = 300;
 const STALE_SESSION_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_DATA_DIR_ENV_VARS: readonly string[] = [
+  'UNIFIED_MEMORY_DATA_DIR',
+  'PLUGIN_DATA',
+] as const;
 
-export function resolvePluginDataDir(env: NodeJS.ProcessEnv = process.env): string {
+function normalizeConfigLocalePreference(raw: unknown): LocalePreference {
+  if (typeof raw !== 'string') return 'auto';
+  const cleaned = raw.trim().split('.')[0]?.split('@')[0]?.trim().toLowerCase() ?? '';
+  if (!cleaned || cleaned === 'auto') return 'auto';
+  if (cleaned === 'zh' || cleaned.startsWith('zh-') || cleaned.startsWith('zh_')) return 'zh';
+  if (cleaned === 'en' || cleaned.startsWith('en-') || cleaned.startsWith('en_')) return 'en';
+  return 'auto';
+}
+
+export interface ResolvePluginDataDirOptions {
+  /** Highest-priority explicit data directory (e.g. from host config or host storage helper). */
+  explicitDataDir?: string;
+  /** Ordered env var names checked when `explicitDataDir` is unset. Defaults to `['UNIFIED_MEMORY_DATA_DIR', 'PLUGIN_DATA']`. */
+  envVars?: readonly string[];
+  /** Host-specific default directory when neither explicit path nor env var is set. */
+  defaultDir?: string;
+  /** Fallback directory name under `os.tmpdir()` if preferred dir is unwritable. Defaults to `'unified-memory'`. */
+  fallbackDirName?: string;
+}
+
+/**
+ * Resolves the persistent plugin data directory for `config.json`, `sessions/`,
+ * and `diagnostics.jsonl`.
+ * Precedence:
+ * 1. Explicit `explicitDataDir` argument
+ * 2. First non-empty env var in `envVars` (defaults to `UNIFIED_MEMORY_DATA_DIR`, then `PLUGIN_DATA`)
+ * 3. `defaultDir` (defaults to `~/.unified-memory`)
+ * 4. Fallback `os.tmpdir()/<fallbackDirName>` if preferred dir is unwritable
+ */
+export function resolvePluginDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: string | ResolvePluginDataDirOptions,
+): string {
+  const opts: ResolvePluginDataDirOptions =
+    typeof options === 'string' ? { explicitDataDir: options } : (options ?? {});
+  const envVars = opts.envVars ?? DEFAULT_DATA_DIR_ENV_VARS;
+
+  let envDir = '';
+  for (const key of envVars) {
+    const raw = env[key]?.trim();
+    if (raw) {
+      envDir = expandHome(raw);
+      break;
+    }
+  }
+
   const preferred =
-    env.PLUGIN_DATA?.trim() ||
-    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'unified-memory-antigravity');
+    (opts.explicitDataDir?.trim() ? expandHome(opts.explicitDataDir.trim()) : '') ||
+    envDir ||
+    (opts.defaultDir?.trim()
+      ? expandHome(opts.defaultDir.trim())
+      : path.join(os.homedir(), '.unified-memory'));
+
   try {
     fs.mkdirSync(preferred, { recursive: true });
     return preferred;
   } catch {
-    const fallback = path.join(os.tmpdir(), 'unified-memory-antigravity');
+    const fallbackName = opts.fallbackDirName?.trim() || 'unified-memory';
+    const fallback = path.join(os.tmpdir(), fallbackName);
     fs.mkdirSync(fallback, { recursive: true });
     return fallback;
   }
-}
-
-function sanitizePathArray(input: unknown): string[] {
-  if (!Array.isArray(input)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of input) {
-    if (typeof item !== 'string' || !item.trim()) continue;
-    const cleaned = item.trim();
-    if (!seen.has(cleaned)) {
-      seen.add(cleaned);
-      out.push(cleaned);
-    }
-  }
-  return out;
-}
-
-function sanitizeExternalRuleTrust(
-  input: unknown,
-): Record<string, WorkspaceExternalTrustConfig> {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
-  const result: Record<string, WorkspaceExternalTrustConfig> = {};
-  for (const [rawKey, rawVal] of Object.entries(input as Record<string, unknown>)) {
-    if (!rawKey.trim() || !rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) {
-      continue;
-    }
-    const rec = rawVal as Record<string, unknown>;
-    const allowPaths = sanitizePathArray(rec.allowPaths);
-    const denyPaths = sanitizePathArray(rec.denyPaths);
-    if (allowPaths.length > 0 || denyPaths.length > 0) {
-      result[rawKey.trim()] = { allowPaths, denyPaths };
-    }
-  }
-  return result;
 }
 
 export function loadPluginConfig(dataDir: string = resolvePluginDataDir()): UnifiedMemoryConfig {
@@ -70,6 +98,7 @@ export function loadPluginConfig(dataDir: string = resolvePluginDataDir()): Unif
   try {
     const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Partial<UnifiedMemoryConfig>;
     return {
+      locale: normalizeConfigLocalePreference(raw.locale),
       injectCodexSummaryOnStart:
         typeof raw.injectCodexSummaryOnStart === 'boolean'
           ? raw.injectCodexSummaryOnStart
@@ -109,6 +138,8 @@ export function savePluginConfig(
   const next: UnifiedMemoryConfig = {
     ...current,
     ...patch,
+    locale:
+      patch.locale !== undefined ? normalizeConfigLocalePreference(patch.locale) : current.locale,
     externalRuleTrust:
       patch.externalRuleTrust !== undefined
         ? sanitizeExternalRuleTrust(patch.externalRuleTrust)
@@ -116,30 +147,6 @@ export function savePluginConfig(
   };
   atomicWriteFile(path.join(dataDir, 'config.json'), JSON.stringify(next, null, 2) + '\n');
   return next;
-}
-
-export function getWorkspaceExternalTrust(
-  externalRuleTrust: Record<string, WorkspaceExternalTrustConfig> | undefined,
-  workspaceRoot: string,
-): WorkspaceExternalTrustConfig {
-  if (!externalRuleTrust) return { allowPaths: [], denyPaths: [] };
-  const resolvedWs = path.resolve(workspaceRoot);
-  const realWs = canonicalizeFsPath(workspaceRoot);
-  const allowSet = new Set<string>();
-  const denySet = new Set<string>();
-
-  for (const [key, entry] of Object.entries(externalRuleTrust)) {
-    const normKey = path.resolve(key);
-    if (normKey === resolvedWs || normKey === realWs || canonicalizeFsPath(normKey) === realWs) {
-      for (const p of entry.allowPaths) allowSet.add(canonicalizeFsPath(p));
-      for (const p of entry.denyPaths) denySet.add(canonicalizeFsPath(p));
-    }
-  }
-
-  return {
-    allowPaths: Array.from(allowSet).sort(),
-    denyPaths: Array.from(denySet).sort(),
-  };
 }
 
 export type ExternalTrustAction = 'allow' | 'deny' | 'revoke' | 'clear_workspace';
@@ -158,7 +165,6 @@ export function updateWorkspaceExternalTrust(
   const wsKey = canonicalizeFsPath(workspaceRoot);
   const resolvedWs = path.resolve(workspaceRoot);
 
-  // Merge any alias keys for this workspace under canonical wsKey
   const existing = getWorkspaceExternalTrust(config.externalRuleTrust, workspaceRoot);
   const nextMap: Record<string, WorkspaceExternalTrustConfig> = {};
   for (const [k, v] of Object.entries(config.externalRuleTrust)) {
@@ -303,31 +309,48 @@ export function gcStaleSessions(dataDir: string = resolvePluginDataDir()): void 
 }
 
 /**
- * Checks whether a compaction event occurred since the last PreInvocation call
- * by detecting either a drop in `initialNumSteps` or a compaction marker in
- * the newly appended bytes of `transcript_full.jsonl`.
+ * Detects conversation compaction via host `replaceGeneration` bump,
+ * step counter drop (`initialNumSteps`), transcript shrinkage, or JSONL markers.
  */
 export function detectCompaction(
   state: SessionState,
-  initialNumSteps: number | null,
-  transcriptPath: string | null,
+  options?: {
+    replaceGeneration?: number | null;
+    initialNumSteps?: number | null;
+    transcriptPath?: string | null;
+    compactionPatterns?: readonly RegExp[];
+  },
 ): { compacted: boolean; newOffset: number } {
   let compacted = false;
   let newOffset = state.transcriptByteOffset;
 
   if (
-    typeof initialNumSteps === 'number' &&
-    state.lastInitialNumSteps > 0 &&
-    initialNumSteps < state.lastInitialNumSteps
+    typeof options?.replaceGeneration === 'number' &&
+    typeof state.lastReplaceGeneration === 'number' &&
+    options.replaceGeneration > state.lastReplaceGeneration
   ) {
     compacted = true;
   }
+
+  if (
+    typeof options?.initialNumSteps === 'number' &&
+    state.lastInitialNumSteps > 0 &&
+    options.initialNumSteps < state.lastInitialNumSteps
+  ) {
+    compacted = true;
+  }
+
+  const transcriptPath = options?.transcriptPath ?? null;
+  const patterns = options?.compactionPatterns ?? [
+    /"type"\s*:\s*"[^"]*COMPACT[^"]*"/i,
+    /"type"\s*:\s*"CONVERSATION_SUMMARY"/i,
+    /"type"\s*:\s*"CHECKPOINT"/i,
+  ];
 
   if (transcriptPath && fs.existsSync(transcriptPath)) {
     try {
       const st = fs.statSync(transcriptPath);
       if (st.size < state.transcriptByteOffset) {
-        // Transcript file shrank/rewritten
         compacted = true;
         newOffset = st.size;
       } else if (st.size > state.transcriptByteOffset) {
@@ -340,12 +363,7 @@ export function detectCompaction(
           const chunk = buf.toString('utf8');
           for (const line of chunk.split('\n')) {
             if (!line.trim()) continue;
-            // Detect compaction step markers in JSONL without expensive full parsing
-            if (
-              /"type"\s*:\s*"[^"]*COMPACT[^"]*"/i.test(line) ||
-              /"type"\s*:\s*"CONVERSATION_SUMMARY"/i.test(line) ||
-              /"type"\s*:\s*"CHECKPOINT"/i.test(line)
-            ) {
+            if (patterns.some((re) => re.test(line))) {
               compacted = true;
               break;
             }
@@ -370,7 +388,6 @@ export function appendDiagnosticEvent(
   const logPath = path.join(dataDir, 'diagnostics.jsonl');
   try {
     fs.appendFileSync(logPath, JSON.stringify(event) + '\n', 'utf8');
-    // Trim ring buffer when over 400KB
     const st = fs.statSync(logPath);
     if (st.size > 400 * 1024) {
       const lines = fs
@@ -381,7 +398,7 @@ export function appendDiagnosticEvent(
       atomicWriteFile(logPath, trimmed);
     }
   } catch {
-    // never fail a hook due to diagnostic logging
+    // never fail a runtime hook due to diagnostic logging
   }
 }
 

@@ -12,7 +12,9 @@
     "build:ui": "vite build",
     "dev:ui": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "verify:dist": "npm run build && git -c core.fileMode=false diff --exit-code dist/",
+    "verify:release": "npm run typecheck && npm run verify:dist && npm test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

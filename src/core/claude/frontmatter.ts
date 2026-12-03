@@ -1,3 +1,7 @@
+// GENERATED FROM unified-memory-core — DO NOT EDIT DIRECTLY.
+// Source: unified-memory-core/src/claude/frontmatter.ts
+// Run `npm run sync` in unified-memory-core to update.
+
 import type { ClaudeFrontmatterSchema, ClaudeMemoryType } from '../types.js';
 
 export interface ParsedFrontmatter {

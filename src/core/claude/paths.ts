@@ -1,3 +1,7 @@
+// GENERATED FROM unified-memory-core — DO NOT EDIT DIRECTLY.
+// Source: unified-memory-core/src/claude/paths.ts
+// Run `npm run sync` in unified-memory-core to update.
+
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -317,7 +321,6 @@ export function readClaudeCodeExternalApproval(
     };
   };
 
-  // 1. Direct lookup on resolved path and canonical realpath
   for (const key of [resolvedWs, realWs]) {
     if (Object.prototype.hasOwnProperty.call(projects, key)) {
       const state = extractState(key, projects[key]);
@@ -325,7 +328,6 @@ export function readClaudeCodeExternalApproval(
     }
   }
 
-  // 2. Fallback: compare normalized/canonical keys (handles trailing slash or symlinked project key)
   for (const [projKey, val] of Object.entries(projects)) {
     if (!projKey.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(projKey)) continue;
     const normKey = path.resolve(projKey);

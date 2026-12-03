@@ -1,3 +1,7 @@
+// GENERATED FROM unified-memory-core — DO NOT EDIT DIRECTLY.
+// Source: unified-memory-core/src/claude/rules.ts
+// Run `npm run sync` in unified-memory-core to update.
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,7 +25,7 @@ import {
   readClaudeSettings,
   resolveGitTopLevel,
 } from './paths.js';
-import { getWorkspaceExternalTrust } from '../session/state.js';
+import { getWorkspaceExternalTrust } from './trust.js';
 
 const MAX_IMPORT_DEPTH = 5;
 
@@ -55,7 +59,6 @@ export function globToRegExp(glob: string): RegExp {
     const ch = normalized[i];
     if (ch === '*') {
       if (normalized[i + 1] === '*') {
-        // `**/` matches zero or more path segments
         if (normalized[i + 2] === '/') {
           rx += '(?:.*/)?';
           i += 3;
@@ -93,7 +96,6 @@ export function matchesGlobPatterns(targetPath: string, patterns: string[]): boo
     for (const expanded of expandBraceGlob(trimmed)) {
       const re = globToRegExp(expanded);
       if (re.test(normTarget)) return true;
-      // Also allow matching basename when pattern has no slash (e.g., "*.ts")
       if (!expanded.includes('/') && re.test(path.posix.basename(normTarget))) {
         return true;
       }
@@ -170,7 +172,6 @@ export function stripHtmlComments(markdown: string): string {
       i++;
     }
 
-    // Preserve empty lines only if they weren't wholly comment lines
     if (result.trim() !== '' || line.trim() === '') {
       out.push(result);
     }
@@ -181,6 +182,21 @@ export function stripHtmlComments(markdown: string): string {
 
 function safeRealpath(filePath: string): string {
   return canonicalizeFsPath(filePath);
+}
+
+/**
+ * Normalizes a host-supplied `alreadyLoadedPaths` set so both resolved and
+ * realpath variants match reliably (handling macOS `/var` -> `/private/var`).
+ */
+function buildCanonicalPathSet(paths?: ReadonlySet<string>): Set<string> | undefined {
+  if (!paths || paths.size === 0) return undefined;
+  const set = new Set<string>();
+  for (const p of paths) {
+    if (!p || !p.trim()) continue;
+    set.add(path.resolve(p));
+    set.add(safeRealpath(p));
+  }
+  return set;
 }
 
 /**
@@ -209,6 +225,40 @@ export interface RuleExternalTrustOptions {
   claudeStateFilePath?: string;
   trustClaudeCodeExternalApprovals?: boolean;
   externalRuleTrust?: Record<string, WorkspaceExternalTrustConfig>;
+}
+
+export interface HostRuleProfile {
+  /** Human-readable harness name used in internal dedup markers (e.g. `'Antigravity'`, `'DeepSeek Harness'`, `'Codex'`). */
+  readonly hostName: string;
+  /** Basenames loaded natively by the harness (e.g. `['AGENTS.md', 'GEMINI.md']`, `['AGENTS.md', 'AGENTS.local.md']`, `['AGENTS.md', 'AGENTS.override.md']`). */
+  readonly nativeRuleFilenames: readonly string[];
+}
+
+export interface HostRuleDedupOptions extends HostRuleProfile {
+  /** Whether to skip expanding `@import`s targeting native host instruction files inside workspace. */
+  deduplicateNativeAgentsMd?: boolean;
+  /**
+   * Canonical or resolved paths already injected natively by the host (e.g., from
+   * a host instruction loader). Matching rule files keep `dedupedByHost: true`
+   * and still expand their `@import` graph into `importedOnlyContent` without duplicating raw bodies.
+   */
+  alreadyLoadedPaths?: ReadonlySet<string>;
+}
+
+function assertHostRuleProfile(profile: HostRuleProfile): {
+  hostName: string;
+  nativeRuleFilenames: readonly string[];
+} {
+  if (!profile || typeof profile.hostName !== 'string' || !profile.hostName.trim()) {
+    throw new Error('HostRuleProfile.hostName is required and must be a non-empty string');
+  }
+  if (!Array.isArray(profile.nativeRuleFilenames)) {
+    throw new Error('HostRuleProfile.nativeRuleFilenames is required and must be an array');
+  }
+  return {
+    hostName: profile.hostName.trim(),
+    nativeRuleFilenames: profile.nativeRuleFilenames,
+  };
 }
 
 export interface ExternalRuleTrustContext {
@@ -361,12 +411,16 @@ function dedupeApprovedTargets(
   return out;
 }
 
-function isNativeAntigravityRuleInWorkspace(
+export function isNativeHostRuleInWorkspace(
   resolvedPath: string,
   workspaceRoots: string[],
+  nativeRuleFilenames: readonly string[],
 ): boolean {
+  if (!Array.isArray(nativeRuleFilenames)) {
+    throw new Error('nativeRuleFilenames is required and must be an array');
+  }
   const base = path.basename(resolvedPath);
-  if (base !== 'AGENTS.md' && base !== 'GEMINI.md') return false;
+  if (!nativeRuleFilenames.includes(base)) return false;
   for (const ws of workspaceRoots) {
     const normWs = safeRealpath(ws);
     if (isPathWithinRoot(resolvedPath, normWs)) {
@@ -378,43 +432,55 @@ function isNativeAntigravityRuleInWorkspace(
 
 export interface ExpandImportsResult {
   content: string;
+  /** Expanded content from `@import` targets only (excluding the host file's own body). */
+  importedOnlyContent: string;
   imports: string[];
   skippedDuplicateAgentsMd: string[];
   blockedExternalTargets: BlockedExternalRuleTarget[];
   approvedExternalTargets: ApprovedExternalRuleTarget[];
 }
 
+export interface ExpandAtImportsOptions extends HostRuleDedupOptions {
+  workspaceRoot?: string;
+  workspaceRoots?: string[];
+  maxDepth?: number;
+  externalTrust?: ExternalRuleTrustContext;
+  sourceScope?: ClaudeRuleScope;
+}
+
 /**
  * Expands Claude Code `@path` / `@import path` references recursively up to 5 hops,
  * skipping fenced code blocks and inline backticks, with cycle detection,
  * optional workspace external-trust enforcement, and optional deduplication against
- * native workspace `AGENTS.md` / `GEMINI.md`.
+ * native workspace host rules (specified via required `hostName` & `nativeRuleFilenames`)
+ * or `alreadyLoadedPaths`.
  */
 export function expandAtImports(
   rawContent: string,
   sourceFilePath: string,
-  options?: {
-    workspaceRoot?: string;
-    workspaceRoots?: string[];
-    deduplicateNativeAgentsMd?: boolean;
-    maxDepth?: number;
-    externalTrust?: ExternalRuleTrustContext;
-    sourceScope?: ClaudeRuleScope;
-  },
+  options: ExpandAtImportsOptions,
 ): ExpandImportsResult {
-  const workspaceRoot = options?.workspaceRoot;
-  const workspaceRoots = options?.workspaceRoots ?? [];
-  const deduplicateNativeAgentsMd = options?.deduplicateNativeAgentsMd ?? true;
-  const maxDepth = options?.maxDepth ?? MAX_IMPORT_DEPTH;
-  const externalTrust = options?.externalTrust;
-  const sourceScope: ClaudeRuleScope = options?.sourceScope ?? 'project';
+  const { hostName, nativeRuleFilenames } = assertHostRuleProfile(options);
+  const workspaceRoot = options.workspaceRoot;
+  const workspaceRoots = options.workspaceRoots ?? [];
+  const deduplicateNativeAgentsMd = options.deduplicateNativeAgentsMd ?? true;
+  const canonicalLoaded = buildCanonicalPathSet(options.alreadyLoadedPaths);
+  const maxDepth = options.maxDepth ?? MAX_IMPORT_DEPTH;
+  const externalTrust = options.externalTrust;
+  const sourceScope: ClaudeRuleScope = options.sourceScope ?? 'project';
 
   const imports: string[] = [];
+  const topLevelImportedBlocks: string[] = [];
   const skippedDuplicateAgentsMd: string[] = [];
   const blockedExternalTargets: BlockedExternalRuleTarget[] = [];
   const approvedExternalTargets: ApprovedExternalRuleTarget[] = [];
 
-  function processText(content: string, currentFile: string, depth: number, stack: Set<string>): string {
+  function processText(
+    content: string,
+    currentFile: string,
+    depth: number,
+    stack: Set<string>,
+  ): string {
     const lines = content.replace(/\r\n/g, '\n').split('\n');
     const out: string[] = [];
     let inFence = false;
@@ -439,7 +505,6 @@ export function expandAtImports(
         continue;
       }
 
-      // Check standalone `@import path` or `@path/to/file.md` lines (ignoring code spans)
       const standaloneMatch =
         /^\s*(?:@import\s+|@)(~\/[^\s`]+|\.{0,2}\/[^\s`]+|[A-Za-z0-9._/-]+\.(?:md|markdown|txt))\s*$/i.exec(
           line,
@@ -506,10 +571,18 @@ export function expandAtImports(
         }
       }
 
-      if (deduplicateNativeAgentsMd && isNativeAntigravityRuleInWorkspace(realTarget, workspaceRoots)) {
+      const alreadyLoadedTarget =
+        canonicalLoaded !== undefined &&
+        (canonicalLoaded.has(realTarget) || canonicalLoaded.has(path.resolve(candidatePath)));
+
+      if (
+        deduplicateNativeAgentsMd &&
+        (alreadyLoadedTarget ||
+          isNativeHostRuleInWorkspace(realTarget, workspaceRoots, nativeRuleFilenames))
+      ) {
         skippedDuplicateAgentsMd.push(realTarget);
         out.push(
-          `<!-- [unified-memory] skipped duplicate @${rawRef} (already natively loaded by Antigravity) -->`,
+          `<!-- [unified-memory] skipped duplicate @${rawRef} (already natively loaded by ${hostName}) -->`,
         );
         continue;
       }
@@ -519,7 +592,11 @@ export function expandAtImports(
       nextStack.add(realTarget);
       const importedRaw = fs.readFileSync(realTarget, 'utf8');
       const expandedChild = processText(importedRaw, realTarget, depth + 1, nextStack);
-      out.push(`\n<!-- imported from ${rawRef} -->\n${expandedChild}\n<!-- end import ${rawRef} -->\n`);
+      const wrapped = `\n<!-- imported from ${rawRef} -->\n${expandedChild}\n<!-- end import ${rawRef} -->\n`;
+      if (depth === 0) {
+        topLevelImportedBlocks.push(`#### @${rawRef}\n${expandedChild}`);
+      }
+      out.push(wrapped);
     }
 
     return out.join('\n');
@@ -531,6 +608,7 @@ export function expandAtImports(
 
   return {
     content,
+    importedOnlyContent: topLevelImportedBlocks.join('\n\n'),
     imports,
     skippedDuplicateAgentsMd,
     blockedExternalTargets: dedupeBlockedTargets(blockedExternalTargets),
@@ -573,7 +651,6 @@ export function walkRulesDirectoryWithTrust(
   const externalTrust = options?.externalTrust;
   const sourceScope: ClaudeRuleScope = options?.sourceScope ?? 'project_rule';
 
-  // Check rulesDir itself before reading/traversing in case `.claude/rules` is an external symlink
   if (externalTrust) {
     let rootStat: fs.Stats;
     try {
@@ -634,9 +711,9 @@ export function walkRulesDirectoryWithTrust(
 
       let stat: fs.Stats;
       try {
-        stat = fs.statSync(fullPath); // follows symlinks
+        stat = fs.statSync(fullPath);
       } catch {
-        continue; // broken symlink
+        continue;
       }
 
       const realTarget = safeRealpath(fullPath);
@@ -655,7 +732,7 @@ export function walkRulesDirectoryWithTrust(
               targetIsDir: true,
               status: decision.status,
             });
-            continue; // DO NOT recurse into untrusted external directory
+            continue;
           }
           if (!decision.internal) {
             approvedDirs.push({
@@ -746,6 +823,9 @@ function loadSingleRuleFileWithDiagnostics(
     workspaceRoot?: string;
     workspaceRoots: string[];
     deduplicateNativeAgentsMd: boolean;
+    nativeRuleFilenames: readonly string[];
+    hostName: string;
+    canonicalAlreadyLoaded?: Set<string>;
     parsePathsFrontmatter: boolean;
     fileTrustCtx?: ExternalRuleTrustContext;
     importTrustCtx?: ExternalRuleTrustContext;
@@ -764,6 +844,7 @@ function loadSingleRuleFileWithDiagnostics(
     return { entry: null, blocked: [], approved: [] };
   }
 
+  const resolvedFilePath = path.resolve(filePath);
   const realFilePath = safeRealpath(filePath);
   const displayPath = formatDisplayPath(filePath, options.workspaceRoot);
   const approved: ApprovedExternalRuleTarget[] = [];
@@ -776,7 +857,7 @@ function loadSingleRuleFileWithDiagnostics(
         blocked: [
           {
             kind: 'external_rule_symlink',
-            sourceFile: path.resolve(filePath),
+            sourceFile: resolvedFilePath,
             sourceDisplayPath: displayPath,
             sourceScope: scope,
             resolvedTarget: realFilePath,
@@ -818,13 +899,15 @@ function loadSingleRuleFileWithDiagnostics(
           .filter(Boolean);
       }
     }
-    // If YAML parse failed, Claude Code gracefully falls back to always-on rule!
   }
 
   const expanded = expandAtImports(body, filePath, {
     workspaceRoot: options.workspaceRoot,
     workspaceRoots: options.workspaceRoots,
     deduplicateNativeAgentsMd: options.deduplicateNativeAgentsMd,
+    nativeRuleFilenames: options.nativeRuleFilenames,
+    hostName: options.hostName,
+    alreadyLoadedPaths: options.canonicalAlreadyLoaded,
     externalTrust: isTrustedRuleScope(scope) ? undefined : options.importTrustCtx,
     sourceScope: scope,
   });
@@ -833,20 +916,31 @@ function loadSingleRuleFileWithDiagnostics(
   const allApproved = dedupeApprovedTargets([...approved, ...expanded.approvedExternalTargets]);
 
   const cleaned = stripHtmlComments(expanded.content);
-  if (!cleaned.trim()) {
+  const cleanedImportedOnly = expanded.importedOnlyContent
+    ? stripHtmlComments(expanded.importedOnlyContent)
+    : '';
+  if (!cleaned.trim() && !cleanedImportedOnly.trim()) {
     return { entry: null, blocked: allBlocked, approved: allApproved };
   }
+
+  const dedupedByHost = Boolean(
+    options.canonicalAlreadyLoaded &&
+      (options.canonicalAlreadyLoaded.has(realFilePath) ||
+        options.canonicalAlreadyLoaded.has(resolvedFilePath)),
+  );
 
   return {
     entry: {
       id: realFilePath,
-      filePath: path.resolve(filePath),
+      filePath: resolvedFilePath,
       displayPath,
       scope,
       workspaceRoot: options.workspaceRoot,
       paths: pathsList,
       isConditional: pathsList !== null && pathsList.length > 0,
       content: cleaned,
+      dedupedByHost,
+      importedOnlyContent: cleanedImportedOnly,
       imports: expanded.imports,
       skippedDuplicateAgentsMd: expanded.skippedDuplicateAgentsMd,
       blockedExternalTargets: allBlocked,
@@ -877,19 +971,22 @@ export function getManagedClaudeMdPath(platform: NodeJS.Platform = process.platf
  */
 export function loadClaudeRulesForWorkspaces(
   workspacePaths: string[],
-  options?: RuleExternalTrustOptions & {
-    deduplicateNativeAgentsMd?: boolean;
-    platform?: NodeJS.Platform;
-  },
+  options: RuleExternalTrustOptions &
+    HostRuleDedupOptions & {
+      platform?: NodeJS.Platform;
+    },
 ): {
   globalAlwaysOn: ClaudeRuleEntry[];
   globalConditional: ClaudeRuleEntry[];
   workspaces: WorkspaceRulesBundle[];
 } {
-  const claudeConfigDir = options?.claudeConfigDir ?? getClaudeConfigDir();
-  const homeDir = options?.homeDir ?? os.homedir();
+  const { hostName, nativeRuleFilenames } = assertHostRuleProfile(options);
+  const claudeConfigDir = options.claudeConfigDir ?? getClaudeConfigDir();
+  const homeDir = options.homeDir ?? os.homedir();
   const homeReal = safeRealpath(homeDir);
-  const deduplicateNativeAgentsMd = options?.deduplicateNativeAgentsMd ?? true;
+  const deduplicateNativeAgentsMd = options.deduplicateNativeAgentsMd ?? true;
+  const canonicalAlreadyLoaded = buildCanonicalPathSet(options.alreadyLoadedPaths);
+
   const seenGlobalIds = new Set<string>();
   const globalAlwaysOn: ClaudeRuleEntry[] = [];
   const globalConditional: ClaudeRuleEntry[] = [];
@@ -914,6 +1011,9 @@ export function loadClaudeRulesForWorkspaces(
       loadSingleRuleFileWithDiagnostics(managedPath, 'managed', {
         workspaceRoots: workspacePaths,
         deduplicateNativeAgentsMd,
+        nativeRuleFilenames,
+        hostName,
+        canonicalAlreadyLoaded,
         parsePathsFrontmatter: false,
       }).entry,
     );
@@ -926,6 +1026,9 @@ export function loadClaudeRulesForWorkspaces(
       loadSingleRuleFileWithDiagnostics(userClaudeMd, 'user', {
         workspaceRoots: workspacePaths,
         deduplicateNativeAgentsMd,
+        nativeRuleFilenames,
+        hostName,
+        canonicalAlreadyLoaded,
         parsePathsFrontmatter: false,
       }).entry,
     );
@@ -939,12 +1042,15 @@ export function loadClaudeRulesForWorkspaces(
       loadSingleRuleFileWithDiagnostics(ruleFile, 'user_rule', {
         workspaceRoots: workspacePaths,
         deduplicateNativeAgentsMd,
+        nativeRuleFilenames,
+        hostName,
+        canonicalAlreadyLoaded,
         parsePathsFrontmatter: true,
       }).entry,
     );
   }
 
-  // 4. Per-workspace bundles (supports Antigravity multi-root workspaces!)
+  // 4. Per-workspace bundles (supports single-cwd & multi-root workspaces)
   const workspaces: WorkspaceRulesBundle[] = [];
 
   for (const rawWs of workspacePaths) {
@@ -986,6 +1092,9 @@ export function loadClaudeRulesForWorkspaces(
         workspaceRoot: wsRoot,
         workspaceRoots: [wsRoot],
         deduplicateNativeAgentsMd,
+        nativeRuleFilenames,
+        hostName,
+        canonicalAlreadyLoaded,
         parsePathsFrontmatter,
         fileTrustCtx: trustOverride?.fileTrustCtx ?? wsTrustCtx,
         importTrustCtx: trustOverride?.importTrustCtx ?? wsTrustCtx,
@@ -1030,7 +1139,6 @@ export function loadClaudeRulesForWorkspaces(
       };
       const ancOverride = { fileTrustCtx: ancFileTrust, importTrustCtx: ancImportTrust };
 
-      // Avoid re-loading ~/.claude/CLAUDE.md as ancestor when walking through home
       if (anc === homeDir || ancReal === homeReal) {
         addWsEntry(path.join(anc, 'CLAUDE.md'), 'ancestor', false, ancOverride);
         continue;
@@ -1087,25 +1195,25 @@ export interface SubdirRulesDiscoveryResult {
 export function findSubdirectoryClaudeMdsWithDiagnostics(
   accessedFilePath: string,
   workspaceRoot: string,
-  options?: RuleExternalTrustOptions & {
-    deduplicateNativeAgentsMd?: boolean;
-  },
+  options: RuleExternalTrustOptions & HostRuleDedupOptions,
 ): SubdirRulesDiscoveryResult {
+  const { hostName, nativeRuleFilenames } = assertHostRuleProfile(options);
   const absFile = path.resolve(accessedFilePath);
   const absWs = path.resolve(workspaceRoot);
   if (absFile !== absWs && !absFile.startsWith(absWs + path.sep)) {
     return { entries: [], blocked: [], approved: [] };
   }
 
-  const claudeConfigDir = options?.claudeConfigDir ?? getClaudeConfigDir();
+  const claudeConfigDir = options.claudeConfigDir ?? getClaudeConfigDir();
   const wsSettings = readClaudeSettings(absWs, claudeConfigDir);
   const excludes = wsSettings.claudeMdExcludes;
   const wsTrustCtx = buildWorkspaceTrustContext(absWs, options);
+  const canonicalAlreadyLoaded = buildCanonicalPathSet(options.alreadyLoadedPaths);
 
   const dirs: string[] = [];
   let cur = path.dirname(absFile);
   while (cur.length > absWs.length && cur.startsWith(absWs + path.sep)) {
-    dirs.unshift(cur); // parent-to-child order
+    dirs.unshift(cur);
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -1126,7 +1234,10 @@ export function findSubdirectoryClaudeMdsWithDiagnostics(
       const res = loadSingleRuleFileWithDiagnostics(candidate, 'subdir', {
         workspaceRoot: absWs,
         workspaceRoots: [absWs],
-        deduplicateNativeAgentsMd: options?.deduplicateNativeAgentsMd ?? true,
+        deduplicateNativeAgentsMd: options.deduplicateNativeAgentsMd ?? true,
+        nativeRuleFilenames,
+        hostName,
+        canonicalAlreadyLoaded,
         parsePathsFrontmatter: false,
         fileTrustCtx: wsTrustCtx,
         importTrustCtx: wsTrustCtx,
@@ -1154,9 +1265,7 @@ export function findSubdirectoryClaudeMdsWithDiagnostics(
 export function findSubdirectoryClaudeMds(
   accessedFilePath: string,
   workspaceRoot: string,
-  options?: RuleExternalTrustOptions & {
-    deduplicateNativeAgentsMd?: boolean;
-  },
+  options: RuleExternalTrustOptions & HostRuleDedupOptions,
 ): ClaudeRuleEntry[] {
   return findSubdirectoryClaudeMdsWithDiagnostics(accessedFilePath, workspaceRoot, options).entries;
 }
@@ -1165,17 +1274,20 @@ export function loadConditionalRuleContentWithDiagnostics(
   ruleFilePath: string,
   workspaceRoot: string,
   scope: ClaudeRuleScope,
-  options?: RuleExternalTrustOptions & {
-    deduplicateNativeAgentsMd?: boolean;
-  },
+  options: RuleExternalTrustOptions & HostRuleDedupOptions,
 ): SingleRuleLoadResult {
+  const { hostName, nativeRuleFilenames } = assertHostRuleProfile(options);
   const trusted = isTrustedRuleScope(scope);
   const wsTrustCtx = trusted ? undefined : buildWorkspaceTrustContext(workspaceRoot, options);
   const parsePathsFrontmatter = scope === 'project_rule' || scope === 'user_rule';
+  const canonicalAlreadyLoaded = buildCanonicalPathSet(options.alreadyLoadedPaths);
   return loadSingleRuleFileWithDiagnostics(ruleFilePath, scope, {
     workspaceRoot: trusted ? undefined : workspaceRoot,
     workspaceRoots: [workspaceRoot],
-    deduplicateNativeAgentsMd: options?.deduplicateNativeAgentsMd ?? true,
+    deduplicateNativeAgentsMd: options.deduplicateNativeAgentsMd ?? true,
+    nativeRuleFilenames,
+    hostName,
+    canonicalAlreadyLoaded,
     parsePathsFrontmatter,
     fileTrustCtx: wsTrustCtx,
     importTrustCtx: wsTrustCtx,
@@ -1186,9 +1298,7 @@ export function loadConditionalRuleContent(
   ruleFilePath: string,
   workspaceRoot: string,
   scope: ClaudeRuleScope,
-  options?: RuleExternalTrustOptions & {
-    deduplicateNativeAgentsMd?: boolean;
-  },
+  options: RuleExternalTrustOptions & HostRuleDedupOptions,
 ): ClaudeRuleEntry | null {
   return loadConditionalRuleContentWithDiagnostics(ruleFilePath, workspaceRoot, scope, options)
     .entry;

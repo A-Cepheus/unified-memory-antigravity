@@ -1,3 +1,20 @@
+// GENERATED FROM unified-memory-core — DO NOT EDIT DIRECTLY.
+// Source: unified-memory-core/src/types.ts
+// Run `npm run sync` in unified-memory-core to update.
+
+export type ResolvedLocale = 'zh' | 'en';
+
+export type LocalePreference = 'auto' | 'zh' | 'en';
+
+export interface MemoryIndexWarning {
+  code: 'index_exceeded' | 'index_approaching';
+  totalLines: number;
+  maxLines: number;
+  totalBytes: number;
+  maxBytes: number;
+  totalKb: string;
+}
+
 export type ClaudeMemoryType = 'user' | 'feedback' | 'project' | 'reference';
 
 export const CLAUDE_MEMORY_TYPES: readonly ClaudeMemoryType[] = [
@@ -137,6 +154,10 @@ export interface ClaudeRuleEntry {
   paths: string[] | null;
   isConditional: boolean;
   content: string;
+  /** True when the raw body of this file was already injected by the host's native instruction loader. */
+  dedupedByHost: boolean;
+  /** Expanded `@import` blocks only (HTML comments stripped), used when `dedupedByHost` is true. */
+  importedOnlyContent: string;
   imports: string[];
   skippedDuplicateAgentsMd: string[];
   blockedExternalTargets: BlockedExternalRuleTarget[];
@@ -221,6 +242,10 @@ export interface SessionState {
   sessionStarted: boolean;
   startedAt: string;
   workspacePaths: string[];
+  locale?: ResolvedLocale;
+  lastBaselineCwd?: string;
+  lastReplaceGeneration?: number;
+  hostDedupedPaths?: string[];
   loadedRuleKeys: string[];
   loadedSubdirPaths: string[];
   indexedConditionalRules: IndexedConditionalRule[];
@@ -238,6 +263,9 @@ export interface DiagnosticEvent {
   conversationId: string;
   elapsedMs: number;
   workspacePaths: string[];
+  cwd?: string;
+  locale?: ResolvedLocale;
+  hostDedupedCount?: number;
   injectedCount: number;
   injectedLabels: string[];
   toolName?: string;
@@ -248,6 +276,7 @@ export interface DiagnosticEvent {
 }
 
 export interface UnifiedMemoryConfig {
+  locale: LocalePreference;
   injectCodexSummaryOnStart: boolean;
   codexSummaryMaxBytes: number;
   injectCodexGlobalAgentsMd: boolean;
@@ -258,6 +287,7 @@ export interface UnifiedMemoryConfig {
 }
 
 export const DEFAULT_CONFIG: UnifiedMemoryConfig = {
+  locale: 'auto',
   injectCodexSummaryOnStart: true,
   codexSummaryMaxBytes: 8 * 1024,
   injectCodexGlobalAgentsMd: false,

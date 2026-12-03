@@ -1,3 +1,7 @@
+// GENERATED FROM unified-memory-core — DO NOT EDIT DIRECTLY.
+// Source: unified-memory-core/src/codex/memory.ts
+// Run `npm run sync` in unified-memory-core to update.
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,12 +62,77 @@ function readCodexConfigFlags(codexHome: string): CodexMemoryStatus['configFlags
   }
 }
 
+const DISALLOWED_CODEX_EXT_RE = /\.(?:sqlite|sqlite3|sqlite-wal|sqlite-shm|db|db-wal|db-shm|lock)$/i;
+
+/**
+ * Checks whether a normalized forward-slash relative path inside a Codex memory
+ * generation root is disallowed (traversal, nested `.git`, `.codex-baseline`,
+ * `raw_memories.md`, SQLite/DB/WAL/SHM/lock files).
+ */
+function isDisallowedCodexRelativePath(cleanRel: string): boolean {
+  if (!cleanRel) return true;
+  const segments = cleanRel.split('/').filter((s) => s.length > 0);
+  if (segments.length === 0) return true;
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..') return true;
+    if (seg === '.git' || seg === '.codex-baseline') return true;
+  }
+  const base = segments[segments.length - 1];
+  if (base === 'raw_memories.md') return true;
+  if (DISALLOWED_CODEX_EXT_RE.test(base)) return true;
+  return false;
+}
+
+/**
+ * Verifies via `fs.realpathSync` that `targetPath` exists as a regular file and
+ * remains strictly inside `rootDir` after resolving all symlinks, and that its
+ * canonical relative path inside `rootDir` is also allowed.
+ */
+function resolveSafeCodexFile(rootDir: string, targetPath: string): string | null {
+  try {
+    const realRoot = fs.realpathSync(rootDir);
+    const realTarget = fs.realpathSync(targetPath);
+    if (!realTarget.startsWith(realRoot + path.sep)) {
+      return null;
+    }
+    const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+    if (isDisallowedCodexRelativePath(realRel)) {
+      return null;
+    }
+    if (!fs.statSync(realTarget).isFile()) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
 function collectExtensionFiles(dirPath: string): string[] {
   const extDir = path.join(dirPath, 'extensions');
   if (!fs.existsSync(extDir)) return [];
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(dirPath);
+    const realExt = fs.realpathSync(extDir);
+    if (!realExt.startsWith(realRoot + path.sep)) return [];
+  } catch {
+    return [];
+  }
+
   const files: string[] = [];
+  const visitedDirs = new Set<string>();
 
   function walk(cur: string, relBase: string): void {
+    let realCur: string;
+    try {
+      realCur = fs.realpathSync(cur);
+    } catch {
+      return;
+    }
+    if (!realCur.startsWith(realRoot + path.sep) || visitedDirs.has(realCur)) return;
+    visitedDirs.add(realCur);
+
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(cur, { withFileTypes: true });
@@ -77,7 +146,9 @@ function collectExtensionFiles(dirPath: string): string[] {
       if (e.isDirectory()) {
         walk(full, rel);
       } else if (e.isFile() && (e.name.endsWith('.md') || e.name.endsWith('.txt'))) {
-        files.push(`extensions/${rel}`);
+        if (resolveSafeCodexFile(dirPath, full)) {
+          files.push(`extensions/${rel}`);
+        }
       }
     }
   }
@@ -117,13 +188,14 @@ function inspectGeneration(
   let summaryBytes = 0;
   let summaryLines = 0;
   let summaryMtimeMs = 0;
-  if (fs.existsSync(summaryPath)) {
+  const safeSummaryPath = resolveSafeCodexFile(dirPath, summaryPath);
+  if (safeSummaryPath) {
     try {
-      const st = fs.statSync(summaryPath);
+      const st = fs.statSync(safeSummaryPath);
       hasSummary = true;
       summaryBytes = st.size;
       summaryMtimeMs = st.mtimeMs;
-      const text = fs.readFileSync(summaryPath, 'utf8');
+      const text = fs.readFileSync(safeSummaryPath, 'utf8');
       summaryLines = text === '' ? 0 : text.replace(/\r\n/g, '\n').split('\n').length;
     } catch {
       // ignore
@@ -133,10 +205,11 @@ function inspectGeneration(
   const handbookPath = path.join(dirPath, 'MEMORY.md');
   let hasHandbook = false;
   let handbookBytes = 0;
-  if (fs.existsSync(handbookPath)) {
+  const safeHandbookPath = resolveSafeCodexFile(dirPath, handbookPath);
+  if (safeHandbookPath) {
     try {
       hasHandbook = true;
-      handbookBytes = fs.statSync(handbookPath).size;
+      handbookBytes = fs.statSync(safeHandbookPath).size;
     } catch {
       // ignore
     }
@@ -148,7 +221,12 @@ function inspectGeneration(
     try {
       rolloutCount = fs
         .readdirSync(rolloutsDir, { withFileTypes: true })
-        .filter((e) => e.isFile() && e.name.endsWith('.md')).length;
+        .filter(
+          (e) =>
+            e.isFile() &&
+            e.name.endsWith('.md') &&
+            resolveSafeCodexFile(dirPath, path.join(rolloutsDir, e.name)) !== null,
+        ).length;
     } catch {
       // ignore
     }
@@ -161,7 +239,10 @@ function inspectGeneration(
   if (fs.existsSync(skillsDir)) {
     try {
       for (const e of fs.readdirSync(skillsDir, { withFileTypes: true })) {
-        if (e.isDirectory() && fs.existsSync(path.join(skillsDir, e.name, 'SKILL.md'))) {
+        if (
+          e.isDirectory() &&
+          resolveSafeCodexFile(dirPath, path.join(skillsDir, e.name, 'SKILL.md')) !== null
+        ) {
           skillNames.push(e.name);
         }
       }
@@ -280,12 +361,13 @@ export function readCodexSummary(options?: {
 
   const genStats = chosen === 'v2' ? status.v2 : status.v1;
   const summaryPath = path.join(genStats.dirPath, 'memory_summary.md');
-  if (!fs.existsSync(summaryPath)) {
+  const safeSummaryPath = resolveSafeCodexFile(genStats.dirPath, summaryPath);
+  if (!safeSummaryPath) {
     return { generation: chosen, content: '', truncated: false, totalBytes: 0, mtimeMs: 0 };
   }
 
-  const st = fs.statSync(summaryPath);
-  const raw = fs.readFileSync(summaryPath, 'utf8');
+  const st = fs.statSync(safeSummaryPath);
+  const raw = fs.readFileSync(safeSummaryPath, 'utf8');
   const cleaned = stripCodexVersionHeader(raw);
   const maxBytes = options?.maxBytes ?? 8 * 1024;
   const trunc = truncateByBytesOnLineBoundary(cleaned, maxBytes);
@@ -346,15 +428,7 @@ export function readCodexMemoryFile(
   const rootDir = path.resolve(codexHome, dirName);
   const cleanRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
 
-  if (
-    !cleanRel ||
-    cleanRel.includes('..') ||
-    cleanRel.startsWith('.git') ||
-    cleanRel.startsWith('.codex-baseline') ||
-    cleanRel === 'raw_memories.md' ||
-    cleanRel.endsWith('.sqlite') ||
-    cleanRel.endsWith('.lock')
-  ) {
+  if (isDisallowedCodexRelativePath(cleanRel)) {
     throw new Error(`Disallowed Codex memory path: ${relativePath}`);
   }
 
@@ -366,8 +440,18 @@ export function readCodexMemoryFile(
     throw new Error(`Codex memory file not found: ${generation}/${cleanRel}`);
   }
 
-  const st = fs.statSync(target);
-  const raw = fs.readFileSync(target, 'utf8');
+  const realRoot = fs.realpathSync(rootDir);
+  const realTarget = fs.realpathSync(target);
+  if (!realTarget.startsWith(realRoot + path.sep)) {
+    throw new Error(`Path escapes Codex memory root via symlink: ${relativePath}`);
+  }
+  const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+  if (isDisallowedCodexRelativePath(realRel)) {
+    throw new Error(`Disallowed Codex memory symlink target: ${relativePath}`);
+  }
+
+  const st = fs.statSync(realTarget);
+  const raw = fs.readFileSync(realTarget, 'utf8');
   const text = cleanRel === 'memory_summary.md' ? stripCodexVersionHeader(raw) : raw;
   const trunc = truncateByBytesOnLineBoundary(text, maxBytes);
 
@@ -462,7 +546,9 @@ export function listCodexFiles(
       for (const e of fs.readdirSync(rolloutsDir, { withFileTypes: true })) {
         if (!e.isFile() || !e.name.endsWith('.md')) continue;
         const rel = `rollout_summaries/${e.name}`;
-        const st = fs.statSync(path.join(rolloutsDir, e.name));
+        const safePath = resolveSafeCodexFile(stats.dirPath, path.join(rolloutsDir, e.name));
+        if (!safePath) continue;
+        const st = fs.statSync(safePath);
         items.push({
           category: 'rollout',
           relativePath: rel,
@@ -480,26 +566,71 @@ export function listCodexFiles(
   return items;
 }
 
-function tokenizeQuery(q: string): string[] {
-  return q
+const QUERY_SPLIT_RE = /[\s,;:()[\]{}"'`/\\，。；：、（）【】《》“”‘’？！·—…]+/;
+const HAN_RUN_RE = /\p{Script=Han}+/gu;
+
+/**
+ * Bilingual (Latin + CJK) query tokenizer.
+ * Splits on both ASCII and Chinese full-width punctuation, keeps exact phrases/words,
+ * and generates overlapping 2-gram fallback tokens for CJK runs >= 3 chars so Chinese
+ * queries match even without spaces.
+ */
+export function tokenizeQuery(q: string): { exact: string[]; bigrams: string[] } {
+  const exactSet = new Set<string>();
+  const bigramSet = new Set<string>();
+
+  const parts = q
     .toLowerCase()
-    .split(/[\s,;:()[\]{}"'`/\\]+/)
+    .split(QUERY_SPLIT_RE)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
+    .filter(Boolean);
+
+  for (const part of parts) {
+    const hasHan = /\p{Script=Han}/u.test(part);
+    if (part.length >= 2 || (hasHan && parts.length === 1)) {
+      exactSet.add(part);
+    }
+
+    if (hasHan) {
+      for (const match of part.matchAll(HAN_RUN_RE)) {
+        const run = match[0];
+        if (run.length >= 2) {
+          exactSet.add(run);
+        }
+        if (run.length >= 3) {
+          for (let i = 0; i < run.length - 1 && bigramSet.size < 24; i++) {
+            const bg = run.slice(i, i + 2);
+            if (!exactSet.has(bg)) {
+              bigramSet.add(bg);
+            }
+          }
+        }
+      }
+      // Also extract embedded Latin/digit words inside mixed CJK queries like "SQLite数据库"
+      for (const latin of part.match(/[a-z0-9._-]{2,}/g) ?? []) {
+        exactSet.add(latin);
+      }
+    }
+  }
+
+  return {
+    exact: Array.from(exactSet),
+    bigrams: Array.from(bigramSet),
+  };
 }
 
 function scoreAndExtractSnippet(
   text: string,
   title: string,
-  terms: string[],
-  projectTerms: string[],
+  terms: { exact: string[]; bigrams: string[] },
+  projectTerms: { exact: string[]; bigrams: string[] },
 ): { score: number; snippet: string } {
   const lowerText = text.toLowerCase();
   const lowerTitle = title.toLowerCase();
   let score = 0;
   let bestPos = -1;
 
-  for (const term of terms) {
+  for (const term of terms.exact) {
     if (lowerTitle.includes(term)) score += 6;
     let idx = lowerText.indexOf(term);
     let count = 0;
@@ -511,11 +642,24 @@ function scoreAndExtractSnippet(
     }
   }
 
-  if (score === 0 && terms.length > 0) {
+  // Fallback CJK bigrams add lower weight so exact phrase matches always rank first
+  for (const bg of terms.bigrams) {
+    if (lowerTitle.includes(bg)) score += 2;
+    let idx = lowerText.indexOf(bg);
+    let count = 0;
+    while (idx !== -1 && count < 4) {
+      if (bestPos === -1) bestPos = idx;
+      score += 1;
+      count++;
+      idx = lowerText.indexOf(bg, idx + bg.length);
+    }
+  }
+
+  if (score === 0 && (terms.exact.length > 0 || terms.bigrams.length > 0)) {
     return { score: 0, snippet: '' };
   }
 
-  for (const pt of projectTerms) {
+  for (const pt of projectTerms.exact) {
     if (lowerTitle.includes(pt)) score += 5;
     if (lowerText.includes(pt)) score += 3;
   }
@@ -543,7 +687,9 @@ export function searchCodexMemories(
   const status = getCodexMemoryStatus(codexHome);
   const limit = Math.min(Math.max(options?.limit ?? 12, 1), 50);
   const terms = tokenizeQuery(query);
-  const projectTerms = options?.projectHint ? tokenizeQuery(options.projectHint) : [];
+  const projectTerms = options?.projectHint
+    ? tokenizeQuery(options.projectHint)
+    : { exact: [], bigrams: [] };
 
   const gens: Array<'v2' | 'v1'> = [];
   const mode = options?.generation ?? 'auto';
@@ -574,7 +720,8 @@ export function searchCodexMemories(
       if (file.category === 'rollout' && seenRelPaths.has(file.relativePath)) continue;
       seenRelPaths.add(file.relativePath);
 
-      const fullPath = path.join(genDir, file.relativePath);
+      const fullPath = resolveSafeCodexFile(genDir, path.join(genDir, file.relativePath));
+      if (!fullPath) continue;
       let text: string;
       try {
         text = fs.readFileSync(fullPath, 'utf8');

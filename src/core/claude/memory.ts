@@ -1,3 +1,7 @@
+// GENERATED FROM unified-memory-core — DO NOT EDIT DIRECTLY.
+// Source: unified-memory-core/src/claude/memory.ts
+// Run `npm run sync` in unified-memory-core to update.
+
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -5,12 +9,14 @@ import {
   type ClaudeMemoryIndex,
   type ClaudeMemoryTopic,
   type ClaudeMemoryType,
+  type MemoryIndexWarning,
 } from '../types.js';
 import {
   extractTopicMetadata,
   parseFrontmatter,
   serializeClaudeTopic,
 } from './frontmatter.js';
+import { simpleHashBase36 } from './paths.js';
 
 export const MAX_MEMORY_INDEX_LINES = 200;
 export const MAX_MEMORY_INDEX_BYTES = 25 * 1024; // 25,600 bytes
@@ -25,6 +31,12 @@ function sleepSync(ms: number): void {
   }
 }
 
+/**
+ * Shared cross-process lockfile.
+ * IMPORTANT: Lockfile name `.unified-memory.lock` MUST stay identical across
+ * Antigravity, DeepSeek Harness, and other Unified Memory adapters so
+ * concurrent writes to `~/.claude/projects/<slug>/memory/` serialize safely.
+ */
 export function withFileLock<T>(lockDir: string, fn: () => T): T {
   fs.mkdirSync(lockDir, { recursive: true });
   const lockFile = path.join(lockDir, '.unified-memory.lock');
@@ -85,6 +97,8 @@ export function atomicWriteFile(filePath: string, content: string): void {
 
 /**
  * Validates and sanitizes a topic filename so it stays strictly inside memoryDir.
+ * For pure CJK / non-ASCII topic names (when explicit filename is omitted),
+ * generates a deterministic ASCII slug (`topic-<hash>.md`) instead of throwing.
  */
 export function sanitizeTopicFilename(input: string): string {
   const trimmed = input.trim();
@@ -95,15 +109,57 @@ export function sanitizeTopicFilename(input: string): string {
   if (base !== trimmed || base.includes('..') || base.includes('/') || base.includes('\\')) {
     throw new Error(`Invalid topic filename (path traversal not allowed): ${input}`);
   }
-  const withoutExt = base.replace(/\.md$/i, '');
+  const withoutExt = base.replace(/\.md$/i, '').trim();
   const slug = withoutExt
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  if (!slug || slug === 'memory') {
+
+  if (slug === 'memory') {
+    throw new Error(`Invalid or reserved topic filename: ${input}`);
+  }
+  if (!slug) {
+    // Allow valid Unicode letters/numbers (e.g. Chinese topic names) via deterministic ASCII hash slug
+    if (/[\p{L}\p{N}]/u.test(withoutExt)) {
+      return `topic-${simpleHashBase36(withoutExt)}.md`;
+    }
     throw new Error(`Invalid or reserved topic filename: ${input}`);
   }
   return `${slug}.md`;
+}
+
+function assertNoSymlinkEscape(memoryDir: string, targetPath: string, filename: string): void {
+  let lstat: fs.Stats | null = null;
+  try {
+    lstat = fs.lstatSync(targetPath);
+  } catch {
+    return; // target does not exist yet
+  }
+
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(memoryDir);
+  } catch {
+    realDir = path.resolve(memoryDir);
+  }
+
+  if (lstat.isSymbolicLink()) {
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(targetPath);
+    } catch {
+      // Dangling symlink: reject if its lexical link target escapes memoryDir
+      const rawLink = fs.readlinkSync(targetPath);
+      const resolvedLink = path.resolve(path.dirname(targetPath), rawLink);
+      if (path.dirname(resolvedLink) !== realDir && path.dirname(resolvedLink) !== path.resolve(memoryDir)) {
+        throw new Error(`Symlink escapes memory directory: ${filename}`);
+      }
+      return;
+    }
+    if (path.dirname(realTarget) !== realDir) {
+      throw new Error(`Symlink escapes memory directory: ${filename}`);
+    }
+  }
 }
 
 export function assertInsideMemoryDir(memoryDir: string, filename: string): string {
@@ -116,6 +172,7 @@ export function assertInsideMemoryDir(memoryDir: string, filename: string): stri
   if (path.dirname(target) !== resolvedDir) {
     throw new Error(`Path escapes memory directory: ${filename}`);
   }
+  assertNoSymlinkEscape(resolvedDir, target, filename);
   return target;
 }
 
@@ -181,7 +238,7 @@ export function truncateMemoryIndex(
 }
 
 export function readMemoryIndex(memoryDir: string): ClaudeMemoryIndex {
-  const filePath = path.join(memoryDir, 'MEMORY.md');
+  const filePath = assertInsideMemoryDir(memoryDir, 'MEMORY.md');
   if (!fs.existsSync(filePath)) {
     return {
       filePath,
@@ -293,7 +350,6 @@ function upsertIndexEntry(existingContent: string, filename: string, indexLine: 
   }
 
   if (!replaced) {
-    // Insert before trailing blank lines or trailing link-reference definitions (`[id]: url`)
     let insertAt = lines.length;
     while (insertAt > 0 && lines[insertAt - 1].trim() === '') {
       insertAt--;
@@ -325,12 +381,22 @@ export interface SaveTopicMemoryInput {
   type: ClaudeMemoryType;
   body: string;
   originSessionId?: string;
+  /** Optional host-supplied formatter for MEMORY.md budget warnings (defaults to English). */
+  formatWarning?: (warning: MemoryIndexWarning) => string;
 }
 
 export interface SaveTopicMemoryResult {
   topic: ClaudeMemoryTopic;
   index: ClaudeMemoryIndex;
   warnings: string[];
+  warningItems: MemoryIndexWarning[];
+}
+
+export function formatDefaultMemoryIndexWarning(warning: MemoryIndexWarning): string {
+  if (warning.code === 'index_exceeded') {
+    return `MEMORY.md exceeds Claude Code's 200-line / 25 KB startup limit (${warning.totalLines} lines, ${warning.totalKb} KB). Consider running memory consolidation.`;
+  }
+  return `MEMORY.md is approaching the 200-line / 25 KB startup limit (${warning.totalLines}/${warning.maxLines} lines, ${warning.totalKb}/25 KB).`;
 }
 
 export function saveTopicMemory(
@@ -343,6 +409,7 @@ export function saveTopicMemory(
     );
   }
   const filename = sanitizeTopicFilename(input.filename || input.name);
+  const formatter = input.formatWarning ?? formatDefaultMemoryIndexWarning;
 
   return withFileLock(memoryDir, () => {
     const filePath = assertInsideMemoryDir(memoryDir, filename);
@@ -376,7 +443,7 @@ export function saveTopicMemory(
 
     atomicWriteFile(filePath, serialized);
 
-    const indexPath = path.join(memoryDir, 'MEMORY.md');
+    const indexPath = assertInsideMemoryDir(memoryDir, 'MEMORY.md');
     const existingIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, 'utf8') : '';
     const line = buildIndexLine(input.name, filename, input.description);
     const updatedIndexContent = upsertIndexEntry(existingIndex, filename, line);
@@ -384,18 +451,30 @@ export function saveTopicMemory(
 
     const topic = readTopicMemory(memoryDir, filename)!;
     const index = readMemoryIndex(memoryDir);
-    const warnings: string[] = [];
+    const warningItems: MemoryIndexWarning[] = [];
+    const totalKb = (index.totalBytes / 1024).toFixed(1);
     if (index.truncated) {
-      warnings.push(
-        `MEMORY.md exceeds Claude Code's 200-line / 25 KB startup limit (${index.totalLines} lines, ${(index.totalBytes / 1024).toFixed(1)} KB). Consider running memory consolidation.`,
-      );
+      warningItems.push({
+        code: 'index_exceeded',
+        totalLines: index.totalLines,
+        maxLines: index.maxLines,
+        totalBytes: index.totalBytes,
+        maxBytes: index.maxBytes,
+        totalKb,
+      });
     } else if (index.totalLines >= 175 || index.totalBytes >= 22 * 1024) {
-      warnings.push(
-        `MEMORY.md is approaching the 200-line / 25 KB startup limit (${index.totalLines}/200 lines, ${(index.totalBytes / 1024).toFixed(1)}/25 KB).`,
-      );
+      warningItems.push({
+        code: 'index_approaching',
+        totalLines: index.totalLines,
+        maxLines: index.maxLines,
+        totalBytes: index.totalBytes,
+        maxBytes: index.maxBytes,
+        totalKb,
+      });
     }
 
-    return { topic, index, warnings };
+    const warnings = warningItems.map((item) => formatter(item));
+    return { topic, index, warnings, warningItems };
   });
 }
 
@@ -411,7 +490,7 @@ export function deleteTopicMemory(
       deleted = true;
     }
 
-    const indexPath = path.join(memoryDir, 'MEMORY.md');
+    const indexPath = assertInsideMemoryDir(memoryDir, 'MEMORY.md');
     if (fs.existsSync(indexPath)) {
       const existingIndex = fs.readFileSync(indexPath, 'utf8');
       const updated = removeIndexEntry(existingIndex, path.basename(filePath));
@@ -426,7 +505,7 @@ export function deleteTopicMemory(
 
 export function writeMemoryIndexRaw(memoryDir: string, content: string): ClaudeMemoryIndex {
   return withFileLock(memoryDir, () => {
-    const indexPath = path.join(memoryDir, 'MEMORY.md');
+    const indexPath = assertInsideMemoryDir(memoryDir, 'MEMORY.md');
     atomicWriteFile(indexPath, content.replace(/\r\n/g, '\n'));
     return readMemoryIndex(memoryDir);
   });

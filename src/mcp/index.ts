@@ -29,7 +29,6 @@ import {
   readMemoryIndex,
   readTopicMemory,
   resolveClaudeProject,
-  resolvePluginDataDir,
   savePluginConfig,
   saveTopicMemory,
   searchCodexMemories,
@@ -37,6 +36,10 @@ import {
   writeMemoryIndexRaw,
   type ClaudeMemoryType,
 } from '../core/index.js';
+import {
+  ANTIGRAVITY_HOST_PROFILE,
+  resolveAntigravityDataDir,
+} from '../host-defaults.js';
 
 export const APP_URI = 'ui://unified-memory/app.html';
 export const SERVER_NAME = 'unified-memory';
@@ -178,7 +181,7 @@ export function createUnifiedMemoryServer(options: McpServerOptions = {}): McpSe
   const env = options.env ?? process.env;
   const claudeConfigDir = options.claudeConfigDir ?? getClaudeConfigDir(env);
   const codexHome = options.codexHome ?? getCodexHome(env);
-  const dataDir = options.dataDir ?? resolvePluginDataDir(env);
+  const dataDir = options.dataDir ?? resolveAntigravityDataDir(env);
   const homeDir = options.homeDir ?? os.homedir();
 
   const server = new McpServer(
@@ -510,6 +513,7 @@ export function createUnifiedMemoryServer(options: McpServerOptions = {}): McpSe
         claudeConfigDir,
         homeDir,
         deduplicateNativeAgentsMd: cfg.deduplicateNativeAgentsMd,
+        ...ANTIGRAVITY_HOST_PROFILE,
         trustClaudeCodeExternalApprovals: cfg.trustClaudeCodeExternalApprovals,
         externalRuleTrust: cfg.externalRuleTrust,
       });
@@ -880,6 +884,7 @@ export function createUnifiedMemoryServer(options: McpServerOptions = {}): McpSe
         claudeConfigDir,
         homeDir,
         deduplicateNativeAgentsMd: cfg.deduplicateNativeAgentsMd,
+        ...ANTIGRAVITY_HOST_PROFILE,
         trustClaudeCodeExternalApprovals: cfg.trustClaudeCodeExternalApprovals,
         externalRuleTrust: cfg.externalRuleTrust,
       });

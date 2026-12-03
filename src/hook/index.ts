@@ -18,12 +18,15 @@ import {
   readCodexSummary,
   readMemoryIndex,
   resolveClaudeProject,
-  resolvePluginDataDir,
   saveSessionState,
   type IndexedConditionalRule,
   type SessionState,
   type UnifiedMemoryConfig,
 } from '../core/index.js';
+import {
+  ANTIGRAVITY_HOST_PROFILE,
+  resolveAntigravityDataDir,
+} from '../host-defaults.js';
 
 interface HookStdinPayload {
   hookEventName?: string;
@@ -123,6 +126,7 @@ function buildBaselineInjection(
   const rulesLoaded = loadClaudeRulesForWorkspaces(workspacePaths, {
     claudeConfigDir,
     deduplicateNativeAgentsMd: config.deduplicateNativeAgentsMd,
+    ...ANTIGRAVITY_HOST_PROFILE,
     trustClaudeCodeExternalApprovals: config.trustClaudeCodeExternalApprovals,
     externalRuleTrust: config.externalRuleTrust,
   });
@@ -343,6 +347,7 @@ function handlePostToolUse(
     const loaded = loadClaudeRulesForWorkspaces(workspacePaths, {
       claudeConfigDir: getClaudeConfigDir(process.env),
       deduplicateNativeAgentsMd: config.deduplicateNativeAgentsMd,
+      ...ANTIGRAVITY_HOST_PROFILE,
       trustClaudeCodeExternalApprovals: config.trustClaudeCodeExternalApprovals,
       externalRuleTrust: config.externalRuleTrust,
     });
@@ -411,6 +416,7 @@ function handlePostToolUse(
     const subResult = findSubdirectoryClaudeMdsWithDiagnostics(accessedPath, absWs, {
       claudeConfigDir: getClaudeConfigDir(process.env),
       deduplicateNativeAgentsMd: config.deduplicateNativeAgentsMd,
+      ...ANTIGRAVITY_HOST_PROFILE,
       trustClaudeCodeExternalApprovals: config.trustClaudeCodeExternalApprovals,
       externalRuleTrust: config.externalRuleTrust,
     });
@@ -493,7 +499,10 @@ function handlePreInvocation(
 
   const prevOffset = state.transcriptByteOffset;
   const prevSteps = state.lastInitialNumSteps;
-  const { compacted, newOffset } = detectCompaction(state, initialNumSteps, transcriptPath);
+  const { compacted, newOffset } = detectCompaction(state, {
+    initialNumSteps,
+    transcriptPath,
+  });
   state.transcriptByteOffset = newOffset;
   if (initialNumSteps !== null) {
     state.lastInitialNumSteps = initialNumSteps;
@@ -540,6 +549,7 @@ function handlePreInvocation(
       const trustLoadOpts = {
         claudeConfigDir: getClaudeConfigDir(process.env),
         deduplicateNativeAgentsMd: config.deduplicateNativeAgentsMd,
+        ...ANTIGRAVITY_HOST_PROFILE,
         trustClaudeCodeExternalApprovals: config.trustClaudeCodeExternalApprovals,
         externalRuleTrust: config.externalRuleTrust,
       };
@@ -629,7 +639,7 @@ function handlePreInvocation(
 
 async function main(): Promise<void> {
   const t0 = performance.now();
-  const dataDir = resolvePluginDataDir(process.env);
+  const dataDir = resolveAntigravityDataDir(process.env);
   const config = loadPluginConfig(dataDir);
 
   const raw = await readStdinText();
@@ -672,7 +682,7 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   try {
-    const dataDir = resolvePluginDataDir(process.env);
+    const dataDir = resolveAntigravityDataDir(process.env);
     appendDiagnosticEvent(
       {
         ts: new Date().toISOString(),

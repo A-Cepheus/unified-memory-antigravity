@@ -1,0 +1,19 @@
+{
+  "sourceRepo": "unified-memory-core",
+  "sourceVersion": "0.1.0",
+  "sourceCommit": "8499a23dc895",
+  "contentTreeHash": "422594965ed738daadacf03d3c330900f53f0d739a42a99469d5931dd5fa02b5",
+  "files": {
+    "src/core/claude/frontmatter.ts": "8a26a1fb58f68fc0de72657d2cff5d6a7447a57768dcd5d7c7a19b84438da04e",
+    "src/core/claude/memory.ts": "67ffc19a131a1f2daa2292032448f7a4ece29572092b87f76659d560d6ef5949",
+    "src/core/claude/paths.ts": "dfc951aa7d0310d4e590d86c6e8b0d76c642632dcec5e218ba1a52d7bdbac02a",
+    "src/core/claude/rules.ts": "d727d5dc1b20cfad62489882b40eea6beabb3d8521bf3dd9933537902f71b05d",
+    "src/core/claude/trust.ts": "58b3cdb237379d231bde7fe63f0f592cc6c17ea47b369f6fef33e4f42a900f31",
+    "src/core/codex/memory.ts": "8afe1af9144a712e68e5f9c4cde0e10b2c29c227023c797bc01be120d0b85eb3",
+    "src/core/index.ts": "5174cb02643c5346628a39ba0d2daec818301b4b4ad533ec01983d2e0446aeb5",
+    "src/core/readonly.ts": "7b4c53267e6030de92c17dcffd4aeb060879eaab862785578f819a2510d7c991",
+    "src/core/session/state.ts": "6aa82be1bb7ff1c34a2bb78bba335bbe4e5ee99ebfbb5aaf9ac8e1eec60b3f69",
+    "src/core/types.ts": "935e40a94367f81c1ece2b9006d2274d15bad15438bc7f6da3a3ec3620ca82c1",
+    "tests/core.shared.test.ts": "8b8e0917d4613df2f9c3b821259977c79c416521356d797436460d4d7f5912da"
+  }
+}

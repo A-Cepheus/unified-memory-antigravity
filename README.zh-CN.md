@@ -4,7 +4,7 @@
 
 # Unified Memory for Antigravity
 
-**面向 Antigravity Desktop 与 CLI 的统一记忆层 —— 完整打通 Claude Code 自动记忆与规则（读写）和 OpenAI Codex CLI 记忆（严格只读），内置原生 MCP App 桌面管理面板。**
+**在 Antigravity Desktop 和 CLI 中，与 Claude Code 共用同一套记忆，加载 Claude Code 的项目规则，也能读取 Codex 的原生记忆，内置原生管理面板。**
 
 <p>
   <img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366F1?style=flat-square" alt="Antigravity Plugin + MCP App" />

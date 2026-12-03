@@ -4,7 +4,7 @@
 
 # Unified Memory for Antigravity
 
-**One unified memory layer for Antigravity Desktop & CLI — bridging Claude Code Auto Memory & Rules (Read-Write) with OpenAI Codex CLI Memory (Strictly Read-Only), plus a native MCP App dashboard.**
+**Share the same memory with Claude Code in Antigravity Desktop and CLI, load Claude Code project rules, and read Codex's native memories, with a built-in dashboard.**
 
 <p>
   <img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366F1?style=flat-square" alt="Antigravity Plugin + MCP App" />
